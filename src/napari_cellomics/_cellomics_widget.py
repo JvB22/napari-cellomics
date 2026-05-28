@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 
 import napari
+import tifffile
 from magicgui.widgets import FileEdit
 from napari.qt.threading import thread_worker
 from napari.utils.notifications import show_info
@@ -10,6 +11,7 @@ from qtpy.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QListWidget,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -43,7 +45,6 @@ def create_text_divider(text):
     layout.addWidget(left_line)
     layout.addWidget(label)
     layout.addWidget(right_line)
-
     return container
 
 
@@ -51,7 +52,6 @@ def create_text_divider(text):
 def analysis_worker(
     img, nuclei_ch, synapse_ch, neurite_ch, stardist_model, synapseg_model, outputdir
 ):
-
     # Segment Nuclei
     nuclei_labels = get_nuclei(img[nuclei_ch], stardist_model, outputdir)
     yield ("nuclei", nuclei_labels)
@@ -86,6 +86,57 @@ def analysis_worker(
     yield ("features", features)
 
 
+@thread_worker
+def batch_analysis_worker(
+    file_paths, nuclei_ch, synapse_ch, neurite_ch, stardist_model, synapseg_model
+):
+
+    all_features = []
+    errors = []
+    total = len(file_paths)
+    cancelled = False
+
+    for i, path in enumerate(file_paths):
+        path = Path(path)
+        stem = path.stem
+        yield ("file_start", (i, total, stem))
+
+        try:
+            img = tifffile.imread(str(path))
+            outputdir = path.parent / (stem + "_output")
+            outputdir.mkdir(exist_ok=True)
+
+            nuclei_labels = get_nuclei(img[nuclei_ch], stardist_model, str(outputdir))
+            synapse_labels = get_puncta(img[synapse_ch], synapseg_model, str(outputdir))
+            neurite_results = get_neurites(img[neurite_ch], str(outputdir), 50)
+            validated_synapses = validate_synapses(
+                neurite_results[3], synapse_labels, img, str(outputdir)
+            )
+            features = extract_features(
+                img,
+                str(outputdir),
+                nuclei_labels,
+                validated_synapses,
+                neurite_results[3],
+                neurite_results[4],
+                nuclei_ch,
+                neurite_ch,
+                synapse_ch,
+            )
+            features["source_file"] = stem
+            features.to_csv(os.path.join(outputdir, "features.csv"))
+            all_features.append(features)
+
+        except Exception as e:
+            errors.append((stem, str(e)))
+            yield ("file_error", (i, total, stem, str(e)))
+            continue
+
+        yield ("file_done", (i, total, stem))
+
+    yield ("batch_complete", (total - len(errors), len(errors)))
+
+
 class CellomicsWidget(QWidget):
     def __init__(self, napari_viewer: "napari.viewer.Viewer"):
         super().__init__()
@@ -100,27 +151,25 @@ class CellomicsWidget(QWidget):
         self.stardist_model = None
         self.synapseg_model = None
 
+        self._batch_worker = None
+
         # UI Components
         self.main_layout = QVBoxLayout()
         self.setLayout(self.main_layout)
 
         # Image layer selection
         self.main_layout.addWidget(create_text_divider("Working Image"))
-
         self.layer_selector = QComboBox()
         self._reset_layer_choices()
         self.main_layout.addWidget(self.layer_selector)
-
         self.viewer.layers.events.inserted.connect(self._reset_layer_choices)
         self.viewer.layers.events.removed.connect(self._reset_layer_choices)
-
         self.layer_selector.currentTextChanged.connect(self._get_and_apply_num_channels)
 
         # SynapSeg model path
         self.main_layout.addWidget(create_text_divider("Synapseg Model"))
         self.synapseg_folder_selector = FileEdit(label="Data Directory:", mode="d")
         self.main_layout.addWidget(self.synapseg_folder_selector.native)
-
         self.load_synapseg_button = QPushButton("Load Model")
         self.load_synapseg_button.clicked.connect(self._load_synapseg_model)
         self.main_layout.addWidget(self.load_synapseg_button)
@@ -130,24 +179,60 @@ class CellomicsWidget(QWidget):
         self.main_layout.addWidget(QLabel("Nuclei Channel"))
         self.nuclei_channel_selector = QComboBox()
         self.main_layout.addWidget(self.nuclei_channel_selector)
-
         self.main_layout.addWidget(QLabel("Synapse Channel"))
         self.synapse_channel_selector = QComboBox()
         self.main_layout.addWidget(self.synapse_channel_selector)
-
         self.main_layout.addWidget(QLabel("Neurite Channel"))
         self.neurite_channel_selector = QComboBox()
         self.main_layout.addWidget(self.neurite_channel_selector)
 
-        # Start analysis
+        # Single image analysis
         self.start_analysis_button = QPushButton("Run Analysis (Single Image)")
         self.start_analysis_button.clicked.connect(self._process_image)
         self.main_layout.addWidget(self.start_analysis_button)
 
+        # Batch processing
+        self.main_layout.addWidget(create_text_divider("Batch Processing"))
+        self.batch_folder_selector = FileEdit(label="Image Folder:", mode="d")
+        self.main_layout.addWidget(self.batch_folder_selector.native)
+
+        # File extension filter
+        ext_row = QWidget()
+        ext_layout = QHBoxLayout(ext_row)
+        ext_layout.setContentsMargins(0, 0, 0, 0)
+        ext_layout.addWidget(QLabel("File type:"))
+        self.extension_selector = QComboBox()
+        self.extension_selector.addItems([".tif", ".tiff"])
+        ext_layout.addWidget(self.extension_selector)
+        self.main_layout.addWidget(ext_row)
+
+        self.scan_batch_button = QPushButton("Scan Folder")
+        self.scan_batch_button.clicked.connect(self._scan_batch_folder)
+        self.main_layout.addWidget(self.scan_batch_button)
+
+        # File list
+        self.file_list = QListWidget()
+        self.file_list.setMaximumHeight(150)
+        self.main_layout.addWidget(self.file_list)
+
+        self.action_layout = QHBoxLayout()
+
+        self.run_batch_button = QPushButton("Run Batch Analysis")
+        self.run_batch_button.clicked.connect(self._start_batch_analysis)
+        self.action_layout.addWidget(self.run_batch_button)
+
+        self.cancel_batch_button = QPushButton("Cancel")
+        self.cancel_batch_button.setEnabled(False)  # Disabled by default
+        self.cancel_batch_button.clicked.connect(self._cancel_batch_analysis)
+        self.action_layout.addWidget(self.cancel_batch_button)
+
+        self.main_layout.addLayout(self.action_layout)
+
+        self._batch_file_paths = []
+
         # Stretch
         self.main_layout.addStretch(1)
 
-    # Functions for getting the current napari layers
     def _get_image_layers(self):
         return [
             layer.name
@@ -163,14 +248,11 @@ class CellomicsWidget(QWidget):
         selected_layer = self.layer_selector.currentText()
         if selected_layer is None or selected_layer == "":
             return 0
-
         try:
             img = self.viewer.layers[selected_layer].data
         except:
             return
-
         options = range(img.shape[0])
-
         selectors = [
             self.nuclei_channel_selector,
             self.synapse_channel_selector,
@@ -194,7 +276,6 @@ class CellomicsWidget(QWidget):
         path = Path(model_path)
         basedir = path.parent
         name = path.name
-
         try:
             self.synapseg_model = self.StarDist2D(None, name=name, basedir=basedir)
             show_info(f"Successfully loaded model: '{name}'")
@@ -210,18 +291,14 @@ class CellomicsWidget(QWidget):
     def _on_worker_yielded(self, data):
         data_type, result = data
         selected_layer = self.layer_selector.currentText()
-
         if data_type == "nuclei":
             self.viewer.add_labels(result, name=f"{selected_layer}_nuclei_labels")
-
         elif data_type == "synapses":
             self.viewer.add_labels(result, name=f"{selected_layer}_synapse_labels")
-
         elif data_type == "validated_synapses":
             self.viewer.add_labels(
                 result, name=f"{selected_layer}_validated_synapse_labels"
             )
-
         elif data_type == "neurites":
             restored, meijering, meijering_mask, meijering_mask_no_small, skeleton = (
                 result
@@ -238,25 +315,24 @@ class CellomicsWidget(QWidget):
 
     def _on_worker_finished(self):
         self.start_analysis_button.setEnabled(True)
-        self.start_analysis_button.setText("Run Analysis")
+        self.start_analysis_button.setText("Run Analysis (Single Image)")
         show_info("Cellomics analysis completed successfully!")
 
     def _on_worker_errored(self, exception):
         self.start_analysis_button.setEnabled(True)
-        self.start_analysis_button.setText("Run Analysis")
+        self.start_analysis_button.setText("Run Analysis (Single Image)")
         raise exception
 
     def _process_image(self):
-        # Check if models are loaded:
         if self.stardist_model is None:
             self._load_stardist_model()
         if self.synapseg_model is None:
             raise ValueError("Please load a valid SynapSeg model")
 
-        # Find the location of the original image
         selected_layer = self.layer_selector.currentText()
         if selected_layer == "":
             raise ValueError("Please select a valid working image first")
+
         layer = self.viewer.layers[selected_layer]
         if layer.source and layer.source.path:
             path = Path(layer.source.path)
@@ -266,8 +342,8 @@ class CellomicsWidget(QWidget):
         outputdir = os.path.join(path.parent, str(path.stem) + "_output")
         if not os.path.isdir(outputdir):
             os.mkdir(outputdir)
-        img = layer.data
 
+        img = layer.data
         nuclei_ch = int(self.nuclei_channel_selector.currentText())
         synapse_ch = int(self.synapse_channel_selector.currentText())
         neurite_ch = int(self.neurite_channel_selector.currentText())
@@ -284,10 +360,99 @@ class CellomicsWidget(QWidget):
             self.synapseg_model,
             outputdir,
         )
-
-        # Connect signals
         worker.yielded.connect(self._on_worker_yielded)
         worker.finished.connect(self._on_worker_finished)
         worker.errored.connect(self._on_worker_errored)
-
         worker.start()
+
+    def _scan_batch_folder(self):
+        folder = Path(self.batch_folder_selector.get_value())
+        ext = self.extension_selector.currentText()
+        self._batch_file_paths = sorted(folder.glob(f"*{ext}"))
+
+        self.file_list.clear()
+        if not self._batch_file_paths:
+            self.file_list.addItem(f"No {ext} files found in folder")
+            return
+
+        for path in self._batch_file_paths:
+            self.file_list.addItem(f"[ ] {path.name}")
+
+    def _on_batch_worker_yielded(self, data):
+        data_type, payload = data
+
+        if data_type == "file_start":
+            i, total, stem = payload
+            self.file_list.item(i).setText(f"[~] {stem}  ({i + 1}/{total})")
+
+        elif data_type == "file_done":
+            i, total, stem = payload
+            self.file_list.item(i).setText(f"[✓] {stem}")
+
+        elif data_type == "file_error":
+            i, total, stem, err = payload
+            self.file_list.item(i).setText(f"[✗] {stem} — {err[:60]}")
+
+        elif data_type == "batch_complete":
+            n_ok, n_err = payload
+            show_info(f"Batch complete: {n_ok} succeeded, {n_err} failed.")
+
+    def _on_batch_worker_finished(self):
+        self.run_batch_button.setEnabled(True)
+        self.run_batch_button.setText("Run Batch Analysis")
+
+        self.cancel_batch_button.setEnabled(False)
+        self.cancel_batch_button.setText("Cancel")
+
+        self.start_analysis_button.setEnabled(True)
+        self._batch_worker = None
+
+    def _on_batch_worker_errored(self, exception):
+        self.run_batch_button.setEnabled(True)
+        self.run_batch_button.setText("Run Batch Analysis")
+        self.cancel_batch_button.setEnabled(False)
+        self.start_analysis_button.setEnabled(True)
+        self._batch_worker = None
+        raise exception
+
+    def _start_batch_analysis(self):
+        if not self._batch_file_paths:
+            raise ValueError("Please scan a folder with images first")
+        if self.stardist_model is None:
+            self._load_stardist_model()
+        if self.synapseg_model is None:
+            raise ValueError("Please load a valid SynapSeg model")
+        if self.nuclei_channel_selector.currentText() == "":
+            raise ValueError("Please configure the channel selectors first")
+
+        nuclei_ch = int(self.nuclei_channel_selector.currentText())
+        synapse_ch = int(self.synapse_channel_selector.currentText())
+        neurite_ch = int(self.neurite_channel_selector.currentText())
+
+        self.run_batch_button.setEnabled(False)
+        self.run_batch_button.setText("Running Batch...")
+        self.cancel_batch_button.setEnabled(True)
+        self.start_analysis_button.setEnabled(False)
+
+        self._batch_worker = batch_analysis_worker(
+            [str(p) for p in self._batch_file_paths],
+            nuclei_ch,
+            synapse_ch,
+            neurite_ch,
+            self.stardist_model,
+            self.synapseg_model,
+        )
+        self._batch_worker.yielded.connect(self._on_batch_worker_yielded)
+        self._batch_worker.finished.connect(self._on_batch_worker_finished)
+        self._batch_worker.errored.connect(self._on_batch_worker_errored)
+
+        self._batch_worker.aborted.connect(self._on_batch_worker_finished)
+
+        self._batch_worker.start()
+
+    def _cancel_batch_analysis(self):
+        if self._batch_worker is not None:
+            self.cancel_batch_button.setEnabled(False)
+            self.cancel_batch_button.setText("Cancelling...")
+            show_info("Stopping batch analysis after the current file finishes...")
+            self._batch_worker.quit()
