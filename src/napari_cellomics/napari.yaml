@@ -1,0 +1,10 @@
+name: napari-cellomics
+display_name: Cellomics Workflow
+contributions:
+  commands:
+    - id: napari-cellomics.make_cellomics_widget
+      title: Open Cellomics Widget
+      python_name: napari_cellomics._cellomics_widget:CellomicsWidget
+  widgets:
+    - command: napari-cellomics.make_cellomics_widget
+      display_name: Cellomics Workflow
