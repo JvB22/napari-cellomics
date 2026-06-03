@@ -123,6 +123,9 @@ def extract_features(
 
     # Neurite area
     neurite_area = np.sum(neurites)
+    percentage_covered_by_neurites = neurite_area / np.sum(
+        np.ones_like(img[nuclei_channel])
+    )
 
     # Synapse area
     synapse_area = np.sum(validated_puncta != 0)
@@ -154,9 +157,10 @@ def extract_features(
         "std_neurite_intensity": std_neurite_intensity,
         "mean_synapse_intensity": mean_synapse_intensity,
         "std_synapse_intensity": std_synapse_intensity,
-        "nuclei_area": nuclei_area,
-        "neurite_area": neurite_area,
-        "synapse_area": synapse_area,
+        "nuclei_area (pixels)": nuclei_area,
+        "neurite_area (pixels)": neurite_area,
+        "percentage_covered_by_neurites (confluency)": percentage_covered_by_neurites,
+        "synapse_area (pixels)": synapse_area,
         "number_of_nuclei": number_of_nuclei,
         "number_of_synapses": number_of_synapses,
         "total_branch_distance": total_branch_distance,

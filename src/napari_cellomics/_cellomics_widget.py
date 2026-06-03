@@ -391,7 +391,7 @@ class CellomicsWidget(QWidget):
 
         elif data_type == "file_error":
             i, total, stem, err = payload
-            self.file_list.item(i).setText(f"[✗] {stem} — {err[:60]}")
+            self.file_list.item(i).setText(f"[x] {stem} — {err[:60]}")
 
         elif data_type == "batch_complete":
             n_ok, n_err = payload
