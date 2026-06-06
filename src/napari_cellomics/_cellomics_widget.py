@@ -8,6 +8,7 @@ from napari.qt.threading import thread_worker
 from napari.utils.notifications import show_info
 from qtpy.QtWidgets import (
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -336,10 +337,14 @@ class CellomicsWidget(QWidget):
         layer = self.viewer.layers[selected_layer]
         if layer.source and layer.source.path:
             path = Path(layer.source.path)
+            outputdir = os.path.join(path.parent, str(path.stem) + "_output")
         else:
-            raise ValueError(f"Could not find the source of layer '{selected_layer}'")
+            outputdir = QFileDialog.getExistingDirectory(
+                self, "Select output directory", ""
+            )
+            if outputdir == "":
+                return
 
-        outputdir = os.path.join(path.parent, str(path.stem) + "_output")
         if not os.path.isdir(outputdir):
             os.mkdir(outputdir)
 
