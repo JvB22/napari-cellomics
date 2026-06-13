@@ -14,6 +14,7 @@ from qtpy.QtWidgets import (
     QLabel,
     QListWidget,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -51,7 +52,14 @@ def create_text_divider(text):
 
 @thread_worker(progress={"total": 5, "desc": "Cellomics Analysis"})
 def analysis_worker(
-    img, nuclei_ch, synapse_ch, neurite_ch, stardist_model, synapseg_model, outputdir
+    img,
+    nuclei_ch,
+    synapse_ch,
+    neurite_ch,
+    stardist_model,
+    synapseg_model,
+    outputdir,
+    min_size,
 ):
     # Segment Nuclei
     nuclei_labels = get_nuclei(img[nuclei_ch], stardist_model, outputdir)
@@ -62,7 +70,7 @@ def analysis_worker(
     yield ("synapses", synapse_labels)
 
     # Segment Neurites
-    neurite_results = get_neurites(img[neurite_ch], outputdir, 50)
+    neurite_results = get_neurites(img[neurite_ch], outputdir, min_size)
     yield ("neurites", neurite_results)
 
     # Validate Synapses
@@ -89,7 +97,13 @@ def analysis_worker(
 
 @thread_worker
 def batch_analysis_worker(
-    file_paths, nuclei_ch, synapse_ch, neurite_ch, stardist_model, synapseg_model
+    file_paths,
+    nuclei_ch,
+    synapse_ch,
+    neurite_ch,
+    stardist_model,
+    synapseg_model,
+    min_size,
 ):
 
     all_features = []
@@ -109,7 +123,7 @@ def batch_analysis_worker(
 
             nuclei_labels = get_nuclei(img[nuclei_ch], stardist_model, str(outputdir))
             synapse_labels = get_puncta(img[synapse_ch], synapseg_model, str(outputdir))
-            neurite_results = get_neurites(img[neurite_ch], str(outputdir), 50)
+            neurite_results = get_neurites(img[neurite_ch], str(outputdir), min_size)
             validated_synapses = validate_synapses(
                 neurite_results[3], synapse_labels, img, str(outputdir)
             )
@@ -187,7 +201,19 @@ class CellomicsWidget(QWidget):
         self.neurite_channel_selector = QComboBox()
         self.main_layout.addWidget(self.neurite_channel_selector)
 
+        # Parameters
+        self.min_size_layout = QHBoxLayout()
+        self.main_layout.addWidget(create_text_divider("Parameters"))
+        self.min_size = QSpinBox()
+        self.min_size.setRange(0, 2**16)
+        self.min_size.setValue(50)
+        self.min_size_label = QLabel("Min Neurite Size (Pixels)")
+        self.min_size_layout.addWidget(self.min_size_label)
+        self.min_size_layout.addWidget(self.min_size)
+        self.main_layout.addLayout(self.min_size_layout)
+
         # Single image analysis
+        self.main_layout.addWidget(create_text_divider("Single File"))
         self.start_analysis_button = QPushButton("Run Analysis (Single Image)")
         self.start_analysis_button.clicked.connect(self._process_image)
         self.main_layout.addWidget(self.start_analysis_button)
@@ -364,6 +390,7 @@ class CellomicsWidget(QWidget):
             self.stardist_model,
             self.synapseg_model,
             outputdir,
+            self.min_size.value(),
         )
         worker.yielded.connect(self._on_worker_yielded)
         worker.finished.connect(self._on_worker_finished)
@@ -446,6 +473,7 @@ class CellomicsWidget(QWidget):
             neurite_ch,
             self.stardist_model,
             self.synapseg_model,
+            self.min_size.value(),
         )
         self._batch_worker.yielded.connect(self._on_batch_worker_yielded)
         self._batch_worker.finished.connect(self._on_batch_worker_finished)
