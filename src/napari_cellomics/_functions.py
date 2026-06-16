@@ -25,10 +25,16 @@ def save_img(img, path, cmap="viridis"):
     plt.close(fig)
 
 
-def get_nuclei(img, stardist_model, outputdir):
+def get_nuclei_stardist(img, stardist_model, outputdir):
     labels, _ = stardist_model.predict_instances(normalize(img))
     imwrite(os.path.join(outputdir, "nuclei_labels.tif"), labels)
     return labels
+
+
+def get_nuclei_cellpose(img, cellpose_model, diameter, outputdir):
+    masks, flows, styles, diams = cellpose_model.eval(img, diameter=diameter)
+    imwrite(os.path.join(outputdir, "nuclei_labels.tif"), masks)
+    return masks
 
 
 def get_puncta(img, synapse_model, outputdir):

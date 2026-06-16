@@ -12,6 +12,7 @@ from qtpy.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QPushButton,
     QSpinBox,
@@ -22,7 +23,8 @@ from qtpy.QtWidgets import (
 from napari_cellomics._functions import (
     extract_features,
     get_neurites,
-    get_nuclei,
+    get_nuclei_cellpose,
+    get_nuclei_stardist,
     get_puncta,
     validate_synapses,
 )
@@ -58,11 +60,21 @@ def analysis_worker(
     neurite_ch,
     stardist_model,
     synapseg_model,
+    cellpose_model,
+    diameter,
+    model_type,
     outputdir,
     min_size,
 ):
     # Segment Nuclei
-    nuclei_labels = get_nuclei(img[nuclei_ch], stardist_model, outputdir)
+    if model_type == "StarDist":
+        nuclei_labels = get_nuclei_stardist(
+            img[nuclei_ch], stardist_model, str(outputdir)
+        )
+    elif model_type == "CellPose":
+        nuclei_labels = get_nuclei_cellpose(
+            img[nuclei_ch], cellpose_model, diameter, str(outputdir)
+        )
     yield ("nuclei", nuclei_labels)
 
     # Segment Synapses
@@ -103,6 +115,9 @@ def batch_analysis_worker(
     neurite_ch,
     stardist_model,
     synapseg_model,
+    cellpose_model,
+    diameter,
+    model_type,
     min_size,
 ):
 
@@ -121,7 +136,15 @@ def batch_analysis_worker(
             outputdir = path.parent / (stem + "_output")
             outputdir.mkdir(exist_ok=True)
 
-            nuclei_labels = get_nuclei(img[nuclei_ch], stardist_model, str(outputdir))
+            if model_type == "StarDist":
+                nuclei_labels = get_nuclei_stardist(
+                    img[nuclei_ch], stardist_model, str(outputdir)
+                )
+            elif model_type == "CellPose":
+                nuclei_labels = get_nuclei_cellpose(
+                    img[nuclei_ch], cellpose_model, diameter, str(outputdir)
+                )
+
             synapse_labels = get_puncta(img[synapse_ch], synapseg_model, str(outputdir))
             neurite_results = get_neurites(img[neurite_ch], str(outputdir), min_size)
             validated_synapses = validate_synapses(
@@ -158,12 +181,15 @@ class CellomicsWidget(QWidget):
         self.viewer = napari_viewer
 
         # Init stardist
+        from cellpose import models
         from stardist.models import StarDist2D
 
         self.StarDist2D = StarDist2D
+        self.CellPose = models
 
         # Model placeholders
         self.stardist_model = None
+        self.cellpose_model = None
         self.synapseg_model = None
 
         self._batch_worker = None
@@ -188,6 +214,17 @@ class CellomicsWidget(QWidget):
         self.load_synapseg_button = QPushButton("Load Model")
         self.load_synapseg_button.clicked.connect(self._load_synapseg_model)
         self.main_layout.addWidget(self.load_synapseg_button)
+
+        # Choose segmentation model
+        self.main_layout.addWidget(create_text_divider("Nuclei Segmentation Model"))
+        self.model_selector = QComboBox()
+        self.model_selector.addItems(["StarDist", "CellPose"])
+        self.model_selector.setCurrentText("StarDist")
+        self.main_layout.addWidget(self.model_selector)
+
+        self.cellpose_diameter = QLineEdit()
+        self.cellpose_diameter.setPlaceholderText("CellPose diameter")
+        self.main_layout.addWidget(self.cellpose_diameter)
 
         # Different channel selectors - these will indicate which channels contain which stainings
         self.main_layout.addWidget(create_text_divider("Channel Selectors"))
@@ -260,6 +297,9 @@ class CellomicsWidget(QWidget):
         # Stretch
         self.main_layout.addStretch(1)
 
+        self._reset_layer_choices()
+        self._get_and_apply_num_channels()
+
     def _get_image_layers(self):
         return [
             layer.name
@@ -315,6 +355,12 @@ class CellomicsWidget(QWidget):
         except Exception as e:
             raise ValueError(f"Could not load the StarDist model:\n{e}")
 
+    def _load_cellpose_model(self):
+        try:
+            self.cellpose_model = self.CellPose.Cellpose(gpu=True, model_type="cyto3")
+        except Exception as e:
+            raise ValueError(f"Could not load the CellPose model:\n{e}")
+
     def _on_worker_yielded(self, data):
         data_type, result = data
         selected_layer = self.layer_selector.currentText()
@@ -351,7 +397,15 @@ class CellomicsWidget(QWidget):
         raise exception
 
     def _process_image(self):
-        if self.stardist_model is None:
+        if (
+            self.model_selector.currentText() == "CellPose"
+            and self.cellpose_model is None
+        ):
+            self._load_cellpose_model()
+        if (
+            self.model_selector.currentText() == "StarDist"
+            and self.stardist_model is None
+        ):
             self._load_stardist_model()
         if self.synapseg_model is None:
             raise ValueError("Please load a valid SynapSeg model")
@@ -359,6 +413,16 @@ class CellomicsWidget(QWidget):
         selected_layer = self.layer_selector.currentText()
         if selected_layer == "":
             raise ValueError("Please select a valid working image first")
+
+        if self.model_selector.currentText() == "CellPose":
+            try:
+                diameter = int(self.cellpose_diameter.text())
+            except:
+                self._on_batch_worker_errored(
+                    ValueError("Please enter a valid diameter")
+                )
+        else:
+            diameter = 0
 
         layer = self.viewer.layers[selected_layer]
         if layer.source and layer.source.path:
@@ -389,6 +453,9 @@ class CellomicsWidget(QWidget):
             neurite_ch,
             self.stardist_model,
             self.synapseg_model,
+            self.cellpose_model,
+            diameter,
+            self.model_selector.currentText(),
             outputdir,
             self.min_size.value(),
         )
@@ -450,12 +517,30 @@ class CellomicsWidget(QWidget):
     def _start_batch_analysis(self):
         if not self._batch_file_paths:
             raise ValueError("Please scan a folder with images first")
-        if self.stardist_model is None:
+        if (
+            self.model_selector.currentText() == "CellPose"
+            and self.cellpose_model is None
+        ):
+            self._load_cellpose_model()
+        if (
+            self.model_selector.currentText() == "StarDist"
+            and self.stardist_model is None
+        ):
             self._load_stardist_model()
         if self.synapseg_model is None:
             raise ValueError("Please load a valid SynapSeg model")
         if self.nuclei_channel_selector.currentText() == "":
             raise ValueError("Please configure the channel selectors first")
+
+        if self.model_selector.currentText() == "CellPose":
+            try:
+                diameter = int(self.cellpose_diameter.text())
+            except:
+                self._on_batch_worker_errored(
+                    ValueError("Please enter a valid diameter")
+                )
+        else:
+            diameter = 0
 
         nuclei_ch = int(self.nuclei_channel_selector.currentText())
         synapse_ch = int(self.synapse_channel_selector.currentText())
@@ -473,6 +558,9 @@ class CellomicsWidget(QWidget):
             neurite_ch,
             self.stardist_model,
             self.synapseg_model,
+            self.cellpose_model,
+            diameter,
+            self.model_selector.currentText(),
             self.min_size.value(),
         )
         self._batch_worker.yielded.connect(self._on_batch_worker_yielded)
