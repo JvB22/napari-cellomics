@@ -120,7 +120,6 @@ def batch_analysis_worker(
     model_type,
     min_size,
 ):
-
     all_features = []
     errors = []
     total = len(file_paths)
@@ -384,6 +383,10 @@ class CellomicsWidget(QWidget):
             self.viewer.add_image(
                 meijering_mask_no_small,
                 name=f"{selected_layer}_meijering_mask_no_small",
+            )
+            self.viewer.add_image(
+                skeleton,
+                name=f"{selected_layer}_skeleton",
             )
 
     def _on_worker_finished(self):
